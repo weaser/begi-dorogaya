@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Курьер апокалипсиса</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #14141c;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #0a0a0f;
+  }
+  #game {
+    background: #1a1a24;
+    max-width: 100vw; max-height: 100vh;
+    touch-action: none;
+  }
+  .screen {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #eee; text-align: center; padding: 20px;
+    background: rgba(10,10,15,0.92);
+  }
+  .hidden { display: none !important; }
+  h1 { font-size: 26px; margin: 0 0 4px; color: #ffb74d; text-shadow: 0 0 12px rgba(255,183,77,0.4); }
+  .subtitle { color: #999; font-size: 13px; margin-bottom: 22px; }
+  .pkg-btn {
+    width: 260px; margin: 8px 0; padding: 14px;
+    border-radius: 12px; border: 2px solid #444;
+    background: #22222e; color: #eee; font-size: 16px;
+    cursor: pointer; text-align: left;
+  }
+  .pkg-btn b { display: block; font-size: 17px; margin-bottom: 3px; }
+  .pkg-btn span { font-size: 12px; color: #aaa; }
+  .pkg-btn.fragile { border-color: #64b5f6; }
+  .pkg-btn.burning { border-color: #ef5350; }
+  .pkg-btn.living { border-color: #81c784; }
+  .pkg-btn:active { transform: scale(0.97); }
+  #restartBtn, #startAgainBtn {
+    margin-top: 18px; padding: 12px 28px; font-size: 16px;
+    border: none; border-radius: 10px; background: #ffb74d; color: #222;
+    font-weight: bold; cursor: pointer;
+  }
+  #result { font-size: 20px; margin-bottom: 6px; }
+  #resultScore { color: #ffb74d; font-size: 15px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+
+  <div id="menuScreen" class="screen">
+    <h1>🛹 КУРЬЕР АПОКАЛИПСИСА</h1>
+    <div class="subtitle">Посылки меняются сами по ходу рейса — держи скейт ровно.</div>
+    <div style="display:flex; gap:14px; margin: 6px 0 22px; font-size:12px; color:#aaa; text-align:left;">
+      <div>📦 <b style="color:#64b5f6;">Хрупкая</b><br>любой удар — конец рейса</div>
+      <div>🔥 <b style="color:#ef5350;">Горящая</b><br>не успел — минус жизнь</div>
+      <div>🐾 <b style="color:#81c784;">Живая</b><br>сама срывается с полосы</div>
+    </div>
+    <button class="pkg-btn" style="border-color:#ffb74d;" onclick="startGame()">
+      <b>▶️ Начать рейс</b>
+      <span>Первая посылка достанется случайно, дальше — по таймеру</span>
+    </button>
+  </div>
+
+  <div id="endScreen" class="screen hidden">
+    <h1 id="endTitle"></h1>
+    <div id="result"></div>
+    <div id="resultScore"></div>
+    <button id="restartBtn" onclick="showMenu()">Новый рейс</button>
+  </div>
+</div>
+
+<script>
+// ---------- Telegram WebApp init ----------
+try {
+  if (window.Telegram && window.Telegram.WebApp) {
+    Telegram.WebApp.ready();
+    Telegram.WebApp.expand();
+    Telegram.WebApp.setHeaderColor && Telegram.WebApp.setHeaderColor('#14141c');
+  }
+} catch(e) {}
+
+// ---------- Canvas setup ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const LOGICAL_W = 400, LOGICAL_H = 720;
+let scale = 1;
+
+function resize() {
+  const availW = window.innerWidth, availH = window.innerHeight;
+  scale = Math.min(availW / LOGICAL_W, availH / LOGICAL_H);
+  canvas.style.width = (LOGICAL_W * scale) + 'px';
+  canvas.style.height = (LOGICAL_H * scale) + 'px';
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = LOGICAL_W * dpr;
+  canvas.height = LOGICAL_H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Lanes ----------
+const LANE_COUNT = 3;
+const LANE_W = LOGICAL_W / LANE_COUNT;
+function laneX(lane) { return LANE_W * lane + LANE_W / 2; }
+
+// ---------- Game state ----------
+const PACKAGE_KEYS = ['fragile', 'burning', 'living'];
+const PACKAGES = {
+  fragile: { name: 'Хрупкая', icon: '📦', color: '#64b5f6', scoreMult: 2,   timer: null, wiggle: false, failText: 'Посылка разбилась вдребезги.' },
+  burning: { name: 'Горящая', icon: '🔥', color: '#ef5350', scoreMult: 1.5, timer: 16,   wiggle: false, failText: 'Посылка сгорела дотла.' },
+  living:  { name: 'Живая',   icon: '🐾', color: '#81c784', scoreMult: 1.3, timer: null, wiggle: true,  failText: 'Посылка вырвалась и сбежала.' }
+};
+
+function pickNextPackage(exclude) {
+  const candidates = PACKAGE_KEYS.filter(k => k !== exclude);
+  const pool = candidates.length ? candidates : PACKAGE_KEYS;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+let state = 'menu'; // menu | playing | ended
+let pkgKey = null, pkg = null;
+let player, obstacles, pickups, particles;
+let distance, speed, spawnTimer, spawnInterval;
+let timeLeft, lives, invuln, wiggleTimer, wiggleWarn, wiggleWarnDir;
+let runTime, lastSwitchTime, switchInterval, bonusScore;
+let bannerText = '', bannerTimer = 0;
+let lastTs = 0;
+
+function showMenu() {
+  document.getElementById('menuScreen').classList.remove('hidden');
+  document.getElementById('endScreen').classList.add('hidden');
+  state = 'menu';
+}
+
+function startGame() {
+  document.getElementById('menuScreen').classList.add('hidden');
+  document.getElementById('endScreen').classList.add('hidden');
+
+  player = { lane: 1, drawLane: 1, y: LOGICAL_H - 140, mode: 'run', modeTimer: 0, tilt: 0 };
+  obstacles = []; pickups = []; particles = [];
+  distance = 0;
+  speed = 220; spawnTimer = 0; spawnInterval = 900;
+  lives = 3;
+  invuln = 300;
+  runTime = 0;
+  bonusScore = 0;
+
+  switchPackage(pickNextPackage(null));
+
+  state = 'playing';
+  lastTs = performance.now();
+  requestAnimationFrame(loop);
+}
+
+// Назначает новую посылку и перезапускает таймер до следующей автосмены
+function switchPackage(key) {
+  pkgKey = key; pkg = PACKAGES[key];
+  timeLeft = pkg.timer;
+  wiggleTimer = pkg.wiggle ? 2200 + Math.random() * 1200 : Infinity;
+  wiggleWarn = 0; wiggleWarnDir = 0;
+  invuln = Math.max(invuln, 800);
+
+  lastSwitchTime = runTime;
+  switchInterval = 15000 + Math.random() * 9000; // 15-24 сек до следующей посылки
+
+  bannerText = pkg.icon + '  ' + pkg.name.toUpperCase();
+  bannerTimer = 1500;
+}
+
+// success=true — рейс со сменой посылки прошёл штатно (по таймеру), даёт бонус к очкам
+function doSwitch(success) {
+  if (success) bonusScore += Math.round(120 * pkg.scoreMult);
+  switchPackage(pickNextPackage(pkgKey));
+}
+
+function endGame(win, reasonText) {
+  state = 'ended';
+  const score = Math.round(distance / 10) + bonusScore;
+  document.getElementById('endTitle').textContent = win ? '✅ Доставлено!' : '💥 Провал рейса';
+  document.getElementById('endTitle').style.color = win ? '#81c784' : '#ef5350';
+  document.getElementById('result').textContent = win ? 'Посылка доставлена в целости.' : reasonText;
+  document.getElementById('resultScore').textContent = 'Очки: ' + score + '  •  Дистанция: ' + Math.round(distance) + 'м';
+  document.getElementById('endScreen').classList.remove('hidden');
+  try {
+    if (window.Telegram && window.Telegram.WebApp && Telegram.WebApp.sendData) {
+      Telegram.WebApp.sendData(JSON.stringify({ package: pkgKey, win, score, distance: Math.round(distance) }));
+    }
+  } catch(e) {}
+}
+
+// ---------- Input ----------
+let touchStartX = 0, touchStartY = 0, touchStartT = 0, touchActive = false;
+
+function onDown(x, y) {
+  touchStartX = x; touchStartY = y; touchStartT = performance.now(); touchActive = true;
+}
+function onUp(x, y) {
+  if (!touchActive) return;
+  touchActive = false;
+  const dx = x - touchStartX, dy = y - touchStartY;
+  const dt = performance.now() - touchStartT;
+  const absX = Math.abs(dx), absY = Math.abs(dy);
+
+  if (state !== 'playing') return;
+
+  if (absX < 24 && absY < 24 && dt < 300) {
+    doJump();
+  } else if (absY > absX && dy > 40) {
+    doSlide();
+  } else if (absX > absY && dx < -40) {
+    changeLane(-1);
+  } else if (absX > absY && dx > 40) {
+    changeLane(1);
+  } else if (dt < 300) {
+    doJump();
+  }
+}
+
+canvas.addEventListener('touchstart', e => { const t = e.touches[0]; onDown(t.clientX, t.clientY); e.preventDefault(); }, {passive:false});
+canvas.addEventListener('touchend', e => { const t = e.changedTouches[0]; onUp(t.clientX, t.clientY); e.preventDefault(); }, {passive:false});
+canvas.addEventListener('mousedown', e => onDown(e.clientX, e.clientY));
+canvas.addEventListener('mouseup', e => onUp(e.clientX, e.clientY));
+
+document.addEventListener('keydown', e => {
+  if (state !== 'playing') return;
+  if (e.key === 'ArrowUp' || e.key === ' ') doJump();
+  else if (e.key === 'ArrowDown') doSlide();
+  else if (e.key === 'ArrowLeft') changeLane(-1);
+  else if (e.key === 'ArrowRight') changeLane(1);
+});
+
+function doJump() {
+  if (player.mode === 'run') { player.mode = 'jump'; player.modeTimer = 0; }
+}
+function doSlide() {
+  if (player.mode === 'run') { player.mode = 'slide'; player.modeTimer = 0; }
+}
+function changeLane(dir) {
+  const nl = player.lane + dir;
+  if (nl >= 0 && nl < LANE_COUNT) player.lane = nl;
+}
+
+// ---------- Obstacle patterns ----------
+// types: 'jump' (needs jump), 'slide' (needs slide/duck), 'wall' (must change lane)
+function spawnRow() {
+  const types = ['jump', 'slide', 'wall'];
+  const row = [null, null, null];
+  const wallLanes = [];
+
+  // decide 1-2 obstacles among lanes, never wall on all 3
+  const count = 1 + Math.floor(Math.random() * 2);
+  const lanesUsed = [];
+  for (let i = 0; i < count; i++) {
+    let lane = Math.floor(Math.random() * LANE_COUNT);
+    if (lanesUsed.includes(lane)) continue;
+    lanesUsed.push(lane);
+    let type = types[Math.floor(Math.random() * types.length)];
+    if (type === 'wall') wallLanes.push(lane);
+    row[lane] = type;
+  }
+  if (wallLanes.length === LANE_COUNT) row[wallLanes[0]] = 'jump';
+
+  for (let lane = 0; lane < LANE_COUNT; lane++) {
+    if (row[lane]) {
+      obstacles.push({ lane, y: -60, type: row[lane], passed: false });
+    }
+  }
+  // occasional pickup in a free lane
+  if (Math.random() < 0.35) {
+    const freeLanes = [0,1,2].filter(l => !row[l]);
+    if (freeLanes.length) {
+      const lane = freeLanes[Math.floor(Math.random()*freeLanes.length)];
+      const type = (pkgKey === 'burning' && Math.random() < 0.5) ? 'clock' : 'coin';
+      pickups.push({ lane, y: -60, type, taken: false });
+    }
+  }
+}
+
+// ---------- Update ----------
+function update(dt) {
+  const dtS = dt / 1000;
+  runTime += dt;
+  speed = 220 + distance * 0.06;
+  distance += speed * dtS * 0.5;
+
+  if (bannerTimer > 0) bannerTimer -= dt;
+
+  // у горящей посылки свой короткий таймер: не успел — теряешь жизнь и она сгорает
+  if (pkg.timer !== null) {
+    timeLeft -= dtS;
+    if (timeLeft <= 0) {
+      lives -= 1;
+      if (lives <= 0) return endGame(false, pkg.failText);
+      doSwitch(false);
+      return;
+    }
+  }
+
+  // автосмена посылки по общему таймеру (если сгорание не сработало раньше)
+  if (runTime - lastSwitchTime >= switchInterval) {
+    doSwitch(true);
+    return;
+  }
+
+  // player mode timers
+  if (player.mode === 'jump') {
+    player.modeTimer += dt;
+    if (player.modeTimer > 480) { player.mode = 'run'; player.modeTimer = 0; }
+  } else if (player.mode === 'slide') {
+    player.modeTimer += dt;
+    if (player.modeTimer > 420) { player.mode = 'run'; player.modeTimer = 0; }
+  }
+  player.drawLane += (player.lane - player.drawLane) * Math.min(1, dt/120);
+
+  // living package wiggle
+  if (pkg.wiggle) {
+    if (wiggleWarn > 0) {
+      wiggleWarn -= dt;
+      if (wiggleWarn <= 0) {
+        const dir = wiggleWarnDir;
+        const nl = player.lane + dir;
+        if (nl >= 0 && nl < LANE_COUNT) player.lane = nl;
+        wiggleTimer = 2200 + Math.random()*1400;
+      }
+    } else {
+      wiggleTimer -= dt;
+      if (wiggleTimer <= 0) {
+        wiggleWarnDir = Math.random() < 0.5 ? -1 : 1;
+        if (player.lane === 0) wiggleWarnDir = 1;
+        if (player.lane === LANE_COUNT-1) wiggleWarnDir = -1;
+        wiggleWarn = 550;
+      }
+    }
+  }
+
+  if (invuln > 0) invuln -= dt;
+
+  // spawn
+  spawnTimer += dt;
+  spawnInterval = Math.max(430, 900 - distance * 0.15);
+  if (spawnTimer > spawnInterval) { spawnTimer = 0; spawnRow(); }
+
+  // move obstacles
+  const moveSpeed = speed * dtS * 1.7;
+  for (const o of obstacles) o.y += moveSpeed;
+  for (const p of pickups) p.y += moveSpeed;
+  obstacles = obstacles.filter(o => o.y < LOGICAL_H + 80);
+  pickups = pickups.filter(p => p.y < LOGICAL_H + 80);
+
+  // collisions
+  const playerYRange = [player.y - 34, player.y + 34];
+  for (const o of obstacles) {
+    if (o.passed) continue;
+    if (o.lane === player.lane && o.y > playerYRange[0] && o.y < playerYRange[1]) {
+      let safe = false;
+      if (o.type === 'jump' && player.mode === 'jump') safe = true;
+      if (o.type === 'slide' && player.mode === 'slide') safe = true;
+      if (invuln > 0) safe = true;
+      if (!safe) {
+        o.passed = true;
+        hitObstacle();
+      } else if (o.y > player.y) {
+        o.passed = true;
+      }
+    }
+  }
+  for (const p of pickups) {
+    if (p.taken) continue;
+    if (p.lane === player.lane && Math.abs(p.y - player.y) < 30) {
+      p.taken = true;
+      if (p.type === 'clock') timeLeft = Math.min((pkg.timer||30) + 10, timeLeft + 6);
+      if (p.type === 'coin') distance += 25;
+    }
+  }
+  pickups = pickups.filter(p => !p.taken);
+}
+
+function hitObstacle() {
+  if (invuln > 0) return;
+  if (pkgKey === 'fragile') {
+    lives = 0;
+  } else {
+    lives -= 1;
+  }
+  invuln = 1200;
+  if (lives <= 0) endGame(false, pkg.failText);
+}
+
+// ---------- Render ----------
+function drawBackground(t) {
+  const g = ctx.createLinearGradient(0,0,0,LOGICAL_H);
+  g.addColorStop(0, '#2b1f33');
+  g.addColorStop(0.45, '#3a2440');
+  g.addColorStop(1, '#17141c');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,LOGICAL_W,LOGICAL_H);
+
+  // moon
+  ctx.fillStyle = 'rgba(255,220,150,0.85)';
+  ctx.beginPath(); ctx.arc(LOGICAL_W-60, 70, 26, 0, Math.PI*2); ctx.fill();
+
+  // building silhouettes (parallax via distance)
+  ctx.fillStyle = '#241a2a';
+  const off = (distance*0.3) % 80;
+  for (let i=-1;i<6;i++) {
+    const bx = i*80 - off;
+    const bh = 90 + ((i*37)%60);
+    ctx.fillRect(bx, 260-bh, 60, bh);
+    ctx.fillStyle = '#2e2133';
+    ctx.fillRect(bx+8, 270-bh, 10, 14);
+    ctx.fillRect(bx+30, 280-bh, 10, 14);
+    ctx.fillStyle = '#241a2a';
+  }
+
+  // road
+  ctx.fillStyle = '#26232c';
+  ctx.fillRect(0, 260, LOGICAL_W, LOGICAL_H-260);
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.lineWidth = 4;
+  const dashOff = (distance*1.5) % 60;
+  for (let lane=1; lane<LANE_COUNT; lane++) {
+    ctx.beginPath();
+    for (let y=-60+dashOff; y<LOGICAL_H; y+=60) {
+      ctx.moveTo(lane*LANE_W, y);
+      ctx.lineTo(lane*LANE_W, y+30);
+    }
+    ctx.stroke();
+  }
+  // cracks
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+  ctx.lineWidth = 2;
+  for (let i=0;i<4;i++) {
+    const cx = (i*97 + (distance*0.5))%LOGICAL_W;
+    const cy = ((i*211 + distance*1.2)%(LOGICAL_H-260))+260;
+    ctx.beginPath();
+    ctx.moveTo(cx,cy); ctx.lineTo(cx+14,cy+10); ctx.lineTo(cx+6,cy+22);
+    ctx.stroke();
+  }
+}
+
+function drawObstacle(o) {
+  const x = laneX(o.lane);
+  if (o.type === 'jump') {
+    ctx.fillStyle = '#5d4037';
+    ctx.beginPath();
+    ctx.ellipse(x, o.y, 26, 20, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle = '#3e2723'; ctx.lineWidth=3; ctx.stroke();
+  } else if (o.type === 'slide') {
+    ctx.fillStyle = '#78909c';
+    ctx.fillRect(x-38, o.y-42, 76, 14);
+    ctx.fillStyle = '#546e7a';
+    ctx.fillRect(x-4, o.y-42, 8, 60);
+  } else if (o.type === 'wall') {
+    ctx.fillStyle = '#8d3b3b';
+    ctx.fillRect(x-40, o.y-50, 80, 70);
+    ctx.fillStyle = 'rgba(255,150,80,0.5)';
+    ctx.fillRect(x-30, o.y-30, 60, 10);
+  }
+}
+function drawPickup(p) {
+  const x = laneX(p.lane);
+  ctx.font = '26px sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(p.type === 'clock' ? '⏱️' : '⚙️', x, p.y);
+}
+
+function drawPlayer() {
+  const x = laneX(player.drawLane);
+  let y = player.y;
+  ctx.save();
+  ctx.translate(x, y);
+
+  let squashY = 1, offsetY = 0;
+  if (player.mode === 'jump') {
+    const p = player.modeTimer/480;
+    offsetY = -Math.sin(p*Math.PI)*55;
+  } else if (player.mode === 'slide') {
+    squashY = 0.55;
+  }
+  ctx.translate(0, offsetY);
+
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(0, 40 - offsetY*0.1, 26, 8, 0,0,Math.PI*2); ctx.fill();
+
+  if (invuln > 0 && Math.floor(invuln/100)%2===0) ctx.globalAlpha = 0.4;
+
+  // board
+  ctx.fillStyle = '#3e2723';
+  ctx.fillRect(-24, 30*squashY, 48, 6);
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.arc(-16, 36*squashY, 5,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(16, 36*squashY, 5,0,Math.PI*2); ctx.fill();
+
+  // body
+  ctx.fillStyle = '#455a64';
+  ctx.fillRect(-14, -10*squashY, 28, 40*squashY);
+
+  // scarf
+  ctx.fillStyle = '#ffb74d';
+  ctx.fillRect(-16, -12*squashY, 32, 8*squashY);
+
+  // head
+  ctx.fillStyle = '#e0c9a6';
+  ctx.beginPath(); ctx.arc(0, -20*squashY, 14, 0, Math.PI*2); ctx.fill();
+
+  // goggles
+  ctx.fillStyle = '#212121';
+  ctx.fillRect(-12, -24*squashY, 24, 8);
+  ctx.fillStyle = '#4fc3f7';
+  ctx.fillRect(-10, -23*squashY, 8, 6);
+  ctx.fillRect(2, -23*squashY, 8, 6);
+
+  // package icon on back
+  ctx.font = '18px sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(pkg.icon, 20, -2*squashY);
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawHUD() {
+  // шкала времени до автосмены текущей посылки
+  const elapsed = runTime - lastSwitchTime;
+  const pct = Math.min(1, elapsed/switchInterval);
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fillRect(16, 14, LOGICAL_W-32, 10);
+  ctx.fillStyle = pkg.color;
+  ctx.fillRect(16, 14, (LOGICAL_W-32)*pct, 10);
+
+  // текущая посылка + дистанция
+  ctx.font = '13px sans-serif'; ctx.fillStyle='#ddd'; ctx.textAlign='left';
+  ctx.fillText(pkg.icon + ' ' + pkg.name, 16, 38);
+  ctx.textAlign='right';
+  ctx.fillText(Math.round(distance)+'м', LOGICAL_W-16, 38);
+
+  // lives
+  ctx.font = '18px sans-serif'; ctx.textAlign='right';
+  let hearts = '';
+  for (let i=0;i<lives;i++) hearts += '❤️';
+  ctx.fillText(hearts, LOGICAL_W-16, 58);
+
+  // timer (только у горящей — отдельный тревожный отсчёт)
+  if (pkg.timer !== null) {
+    ctx.textAlign='center';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillStyle = timeLeft < 6 ? '#ef5350' : '#ffca28';
+    ctx.fillText('🔥 ' + Math.max(0,timeLeft).toFixed(1)+'с', LOGICAL_W/2, 66);
+  }
+
+  // wiggle warning
+  if (pkg.wiggle && wiggleWarn > 0) {
+    ctx.font = '26px sans-serif'; ctx.textAlign='center';
+    ctx.fillStyle = '#ffeb3b';
+    ctx.fillText(wiggleWarnDir < 0 ? '⬅ вырывается!' : 'вырывается! ➡', LOGICAL_W/2, 96);
+  }
+
+  // баннер смены посылки
+  if (bannerTimer > 0) {
+    const a = Math.min(1, bannerTimer/300);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, LOGICAL_H/2 - 46, LOGICAL_W, 92);
+    ctx.font = 'bold 24px sans-serif'; ctx.textAlign='center'; ctx.fillStyle = pkg.color;
+    ctx.fillText('Новая посылка:', LOGICAL_W/2, LOGICAL_H/2 - 12);
+    ctx.font = 'bold 28px sans-serif'; ctx.fillStyle = '#fff';
+    ctx.fillText(bannerText, LOGICAL_W/2, LOGICAL_H/2 + 22);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function render() {
+  drawBackground();
+  for (const p of pickups) drawPickup(p);
+  for (const o of obstacles) drawObstacle(o);
+  drawPlayer();
+  drawHUD();
+}
+
+function loop(ts) {
+  if (state !== 'playing') return;
+  const dt = Math.min(40, ts - lastTs);
+  lastTs = ts;
+  update(dt);
+  if (state === 'playing') {
+    render();
+    requestAnimationFrame(loop);
+  }
+}
+</script>
+</body>
+</html>
